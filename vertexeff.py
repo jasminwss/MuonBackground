@@ -22,7 +22,7 @@ def check_charge_misid(event, candidate):
     return misid
 
 
-def is_reconstructible_mc(event, mc_idx, ShipGeo, veto_geo):
+def is_reconstructible_mc(event, mc_idx, ShipGeo, z_entrance):
     """
     Check if a MC track is reconstructible:
     >= 25 straw hits AND hits in >= 3 stations and vertex in fiducial volume.
@@ -44,7 +44,7 @@ def is_reconstructible_mc(event, mc_idx, ShipGeo, veto_geo):
     )
     if vtx.Z() > ShipGeo.TrackStation1.z:
         return False
-    if vtx.Z() < veto_geo.z0:
+    if vtx.Z() < z_entrance:
         return False
     vertex_node = ROOT.gGeoManager.FindNode(vtx.X(), vtx.Y(), vtx.Z())
     if not vertex_node:
@@ -56,7 +56,7 @@ def is_reconstructible_mc(event, mc_idx, ShipGeo, veto_geo):
     return n_hits >= 25 and len(stations_hit) >= 3
 
 
-def compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, veto_geo):
+def compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, z_entrance):
     z_mc = event.MCTrack[0].GetStartZ()
 
     # --- finde alle Töchter des DIS-Vertex (MotherID == 1) ---
@@ -70,7 +70,7 @@ def compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, veto_g
 
     # --- rekonstruierbar wenn mind. 2 Töchter die Kriterien erfüllen ---
     n_reconstructible = sum(
-        is_reconstructible_mc(event, mc_idx, ShipGeo, veto_geo)
+        is_reconstructible_mc(event, mc_idx, ShipGeo, z_entrance)
         for mc_idx in reco_daughters
     )
     if n_reconstructible < 2:

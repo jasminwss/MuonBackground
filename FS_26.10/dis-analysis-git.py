@@ -1,4 +1,5 @@
 # works with fairship 26.10
+# decay vessel z is taken from ShipGeo.decayVolume (geofile), like in dis-analysis-steel.py; runs with any FairShip worktree
 
 import ROOT, os
 from argparse import ArgumentParser
@@ -9,17 +10,16 @@ import numpy as np
 
 #from rootpyPickler import Unpickler
 import ROOT, os, sys, glob
-# shared modules (selectionsteps, vertexeff, dis_surviving_xyzplots) live one level up
+# shared modules (selectionsteps, vertexeff, disx_surviving_xyzplots) live one level up
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import geomGeant4
 import shipRoot_conf  # loads libgenfit2 + headers (GenFit 02-03-00 has no rootmap/PCM)
 from argparse import ArgumentParser
-from collections import defaultdict
+from collections import defaultdict, Counter
 from tabulate import tabulate
-import yaml
 from ShipGeoConfig import AttrDict
 
-import dis_surviving_xyzplots as xyzplots
+import detector_layout as xyzplots  # ../detector_layout.py: layout from the geo file (dis_surviving_xyzplots had the vessel at z=-2500..2500)
 from vertexeff import compute_vertexing_efficiency, persist_vertexing_efficiency, check_charge_misid, is_reconstructible_mc
 import selectionsteps
 from selectionsteps import (region_labels, selection_steps, sbt_region_names, h,
@@ -32,7 +32,7 @@ from selectionsteps import (region_labels, selection_steps, sbt_region_names, h,
     persist_selection_rawtable, persist_pid_efficiencies, persist_cut_efficiencies,
     persist_mumu_origin_counts, persist_mu_origin_counts, persist_SBT_stats,
     region_label_from_basename, update_selection_counts, update_selection_rawcounts,
-    _xyz_ensure, _factorized_step_value, make_TestVetos_plots
+    _xyz_ensure, _factorized_step_value, make_TestVetos_plots, set_regions
 )
 
 # ---------- setting up argument parser ----------#
@@ -54,7 +54,6 @@ parser.add_argument('--dist2iWall', dest='dist2iWall', help='argument to choose 
 parser.add_argument('--mass_cut', dest='mass_cut', help='Should be activated when a mass cut at 0.15 GeV should be applied', default=False, action='store_true', required=False) # argument to apply a mass cut > 0.15 GeV
 parser.add_argument('--partial_IP_cut', dest='partial_IP_cut', help='Argument to apply a cut on the impact parameter for the partial reco. channel, ip in cm', default=None, action='store', required=False) ####can be used instead of the dileptonic_ip_tresh for the partial reco. channel
 parser.add_argument('--TestVetos', dest='TestVetos', help='Test SBT veto thresholds. Format: min,max,step (MeV). E.g. --TestVetos 40,90,5', default=None, action='store', required=False)
-parser.add_argument('--PID_NO_CONFUSION', dest='PID_NO_CONFUSION', help='Should be activated to apply only PID efficiency without confusion matrix', default=False, action='store_true', required=False) # argument to apply only PID efficiency without confusion matrix
 sin_cut = parser.add_mutually_exclusive_group()
 sin_cut.add_argument('--single', dest='single', help='flag for single track analysis', default=False, action='store_true', required=False) # argument declaring single track analysis
 sin_cut.add_argument('--cut', dest='cut', help='flag if signal selection cuts (apart from impact parameter) should be applied, needs candidate events, so not compatible with single tracks', default=False, action='store_true', required=False) # argument to apply all cuts considered for candidate events, except impact parameter (there is a plot of ip distribution)
@@ -68,6 +67,29 @@ options = parser.parse_args() # with that you can then access the arguments by o
 ana_part = 'muon'
 
 # ---------- define regions  ----------#
+# volume base name (part before the first '_') -> region label; same non-SBT regions as dis-analysis-steel.py
+lisc_region_map = {
+    'DecayVacuum': 'helium',
+    'HeBalloon': 'balloon',
+    'LiSc': 'LiSc',
+    'VetoInnerWall': 'inner_wall',
+    'VetoOuterWall': 'outer_wall',
+    'VetoLongitRib': 'rib',
+    'VetoVerticalRib': 'rib',
+    'glass': 'UBT',
+    'Tr1': 'stt1', # straw tracker station 1 (Tr1_1, Tr1_frame_...)
+    'straw': 'stt1', # straw walls; straw_ exists in all 4 stations, but the DIS events are all in Tr1
+    'cave': 'cave', # cavern air (cave_1)
+    'Cavern': 'cavern' # cavern concrete (Cavern_1)
+}
+lisc_sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib']
+set_regions(
+    labels=['helium', 'balloon'] + lisc_sbt_regions + ['UBT', 'stt1', 'cave', 'cavern'],
+    sbt_labels=lisc_sbt_regions,
+    sbt_names={'LiSc', 'VetoInnerWall', 'VetoOuterWall', 'VetoLongitRib'},
+    basename_map=lisc_region_map,
+)
+unclassified_DIS = Counter() # base names of DIS volumes that are in none of the regions
 
 if options.mass_cut:
     selection_steps.append('mass > 0.15 GeV')
@@ -140,9 +162,6 @@ if cutSBTDISiny:
     print(r"cutSBTDISiny along $|y|<(z-z_{entrance}) \cdot 25 cm/(z_{exit}-z_{entrance})+15 cm$")
 sf = ''
 if options.single: sf = ' (single tracks)'
-PID_NO_CONFUSION = options.PID_NO_CONFUSION
-if PID_NO_CONFUSION:
-    print("No confusion matrix will be applied for PID, only efficiency.")
 partial_IP_cut = int(options.partial_IP_cut) if options.partial_IP_cut else None
 
 if options.TestVetos:
@@ -161,6 +180,7 @@ if options.TestVetos:
     counts_per_veto = {thr: {reg: [0.0 for _ in selection_steps] for reg in region_labels} for thr in veto_thresholds}
 else:
     veto_thresholds = []
+    cut_eff_counts_per_veto = {}
 
 options_tag = ''
 options_tag += 'cut_'
@@ -184,10 +204,9 @@ if options.mass_cut:
     options_tag += 'mass0.15_'
 if cutSBTDISiny is not None:
     options_tag += f'cutSBTDISiny_'
-if PID_NO_CONFUSION:
-    options_tag += 'PIDnoConfusion_'
 if partial_IP_cut:
     options_tag += f'IP{partial_IP_cut}cm_'
+options_tag += 'caloPID_'
 
 # ---------- setting up channel dependent parameters----------#
 channel = options.channel
@@ -228,9 +247,8 @@ if sbt_veto_effcuts_row is not None:
 
 # ---------- load geometry ----------#
 fairship = ROOT.gSystem.Getenv("FAIRSHIP")
-with open(fairship + "/geometry/veto_config_helium.yaml", "r") as file:
-    config = yaml.safe_load(file)
-    veto_geo = AttrDict(config)
+# decay vessel z is taken from ShipGeo.decayVolume (geofile), not from geometry/veto_config_helium.yaml:
+# its z0 (-2478 cm) is stale from the old geometry centred at z=0 and not used by FairShip to build the vessel
 
 # ---------- setting up plots ----------#
 bin_coord = 100 # #bins for all coordinates
@@ -238,6 +256,8 @@ low_x = -150 # lower limit x
 high_x = 150 # upper limit x (and so on)
 low_y = -150
 high_y = 150
+low_z = 3000 # decay vessel z = 3327..8330 cm (FS_26.10 geometry)
+high_z = 9000
 
 if UBTdimension:
     dims = options.UBTdimension.split(',')
@@ -256,7 +276,7 @@ else:
 keylist_hist = []
 keylist_colz = []
 
-item_list = ['all','helium','LiSc','inner_wall','outer_wall','rib','UBT']
+item_list = ['all'] + region_labels
 
 selectionsteps.init_config({
     'channel': channel,
@@ -266,6 +286,7 @@ selectionsteps.init_config({
     'x0': x0, 'x1': x1, 'y0': y0, 'y1': y1,
     'options_tag': options_tag,
     'veto_thresholds': veto_thresholds,
+    'cut_eff_counts_per_veto': cut_eff_counts_per_veto,
     'event_log_lines': event_log_lines,
     'xyz_groups': xyz_groups,
     'pdg_name_map': pdg_name_map,
@@ -285,7 +306,7 @@ for item in item_list:
         box.SetFillStyle(0)
         hist.GetListOfFunctions().Add(box)
 
-ut.bookHist(h, f'Dist2WallvsVtx_z', f'Distance to Wall vs z of IS vertex; z_vtx [cm]; d [cm]',50,-2500,2500,40,0,200)
+ut.bookHist(h, f'Dist2WallvsVtx_z', f'Distance to Wall vs z of IS vertex; z_vtx [cm]; d [cm]',50,low_z,high_z,40,0,200)
 
 ut.bookHist(h, f'Energy_distribution', f'Energy distribution of Muons before any cuts; abs(p) [GeV]', 100,0,350)
 
@@ -310,22 +331,22 @@ ut.bookHist(
 )
 
 ut.bookHist(h, f'x-y-IS-SBT', f'x-y-distribution of vertices in SBT before cuts; x [cm]; y[cm]',bin_coord,low_x,high_x,bin_coord,low_y,high_y)
-ut.bookHist(h, f'z-IS-SBT', f'z-distribution of vertices in SBT before cuts; z [cm]; Events',50,-2500,2500)
-ut.bookHist(h, f'z-IS-SBT-after-cuts', f'z-distribution of vertices in SBT after cuts; z [cm]; Events',50,-2500,2500)
+ut.bookHist(h, f'z-IS-SBT', f'z-distribution of vertices in SBT before cuts; z [cm]; Events',50,low_z,high_z)
+ut.bookHist(h, f'z-IS-SBT-after-cuts', f'z-distribution of vertices in SBT after cuts; z [cm]; Events',50,low_z,high_z)
 
 # ---------- histogram setup (in the booking section at the top) ----------#
 ut.bookHist(h, 'vtx_eff_z_reconstructible', 
             'Reconstructible events vs z; z_{vtx,MC} [cm]; Events', 
-            50, -2500, 2500)
+            50, low_z, high_z)
 ut.bookHist(h, 'vtx_eff_z_found',           
             'Vertex found events vs z; z_{vtx,MC} [cm]; Events',     
-            50, -2500, 2500)
+            50, low_z, high_z)
 ut.bookHist(h, 'vtx_eff_z_ratio',           
             'Vertexing efficiency vs z; z_{vtx,MC} [cm]; Efficiency',
-            50, -2500, 2500)
+            50, low_z, high_z)
 ut.bookHist(h, 'charge_misid_z',            
             'Charge mis-ID events vs z; z_{vtx,MC} [cm]; Events',    
-            50, -2500, 2500)
+            50, low_z, high_z)
 
 
 
@@ -462,8 +483,8 @@ def dist2InnerWall(part_vtx,sgeo):
         minDistance = min(minDistance, distance)
     return minDistance if minDistance < 100000 else 0
 
-def dist2Entrance(part_vtx):
-    return part_vtx.Z() - veto_geo.z0
+def dist2Entrance(part_vtx, ShipGeo):
+    return part_vtx.Z() - ShipGeo.decayVolume.z0
 
 def impact_parameter(part_vtx,part_mom,ShipGeo):
   P = ROOT.TVector3(part_mom.X(),part_mom.Y(),part_mom.Z())
@@ -477,7 +498,7 @@ def impact_parameter(part_vtx,part_mom,ShipGeo):
   dist = ROOT.TMath.Sqrt(dist)
   return dist
 
-def find_zUBT_xy(event,sgeo,z_UBT=-2497): ### remove hardcoding!!!!!
+def find_zUBT_xy(event,sgeo,z_UBT=3287): ### remove hardcoding!!!!! (Upstream_Tagger_1 in FS_26.10 geofile)
     x_DIS = event.MCTrack[0].GetStartX()
     y_DIS = event.MCTrack[0].GetStartY()
     z_DIS = event.MCTrack[0].GetStartZ()
@@ -618,7 +639,7 @@ def is_in_fiducial(candidate, event, sgeo, ShipGeo):
 
     if candidate_pos.Z() > ShipGeo.TrackStation1.z:
         return False
-    if candidate_pos.Z() < veto_geo.z0:
+    if candidate_pos.Z() < ShipGeo.decayVolume.z0:
         return False
 
     vertex_node = ROOT.gGeoManager.FindNode(
@@ -632,45 +653,22 @@ def is_in_fiducial(candidate, event, sgeo, ShipGeo):
     if not tracks_in_fiducial(t1, t2):
         return False
     return True
-# Confusion matrix: PID_CONFUSION[true_type][reco_type] = probability
-# true_type and reco_type: 'e', 'mu', 'hadron'
-# "x" / "->"" is predicted, "y" / "|^"" is true
-# Data from Matei presented at the 35th collaboration meeting. 10 000 e, mu, nu were simulated at detector 10-150 GeV
 
-PID_CONFUSION = {
-    'e':      {'e': 0.9978, 'mu': 0.0, 'hadron': 0.0022},
-    'mu':     {'e': 0.0001, 'mu': 0.9966, 'hadron': 0.0033},
-    'hadron': {'e': 0.0061, 'mu': 0.0062, 'hadron': 0.9877},
-}
+CALO_SPECIES = {0: 'e', 1: 'hadron', 2: 'mu'}  # CaloScoringPlanePID::Species, -1 = unknown
 
+def calo_pid_type(event, track_index):
+    """Calo PID of a fit track; None if its MC track has no scoring plane hit."""
+    mc_id = event.fitTrack2MC[track_index]
+    if mc_id < 0:
+        return None
+    for i, links in enumerate(event.digiCaloScoringPlane2MC):
+        if links[0] == mc_id:
+            return CALO_SPECIES.get(event.Digi_CaloScoringPlaneHits[i].GetPid())
+    return None
 
-def pid_apply_confusion(event, track_index, true_type):
+def pid_decision(event,candidate):
     """
-    Given the true particle type, return the reconstructed type
-    according to the confusion matrix. Deterministic per (event, track).
-    true_type: 'e', 'mu', or 'hadron'
-    returns:   'e', 'mu', or 'hadron'
-    """
-
-    if PID_NO_CONFUSION:
-        return true_type
-
-    evt_time_ns = int(event.ShipEventHeader.GetEventTime())
-    seed = (evt_time_ns * 131071 + track_index + 999983) & 0x7FFFFFFF
-    ROOT.gRandom.SetSeed(seed)
-    rnd = ROOT.gRandom.Rndm()  # uniform in [0, 1)
-
-    probs = PID_CONFUSION[true_type]
-    cumulative = 0.0
-    for reco_type, prob in probs.items():
-        cumulative += prob
-        if rnd < cumulative:
-            return reco_type
-    return 'hadron'  # fallback, should never be reached if rows sum to 1
-
-def pid_decision(event,candidate):  
-    """
-    Interim solution for PID check:Uses track truth info and aoplies PID_Confusion.
+    PID decision of a two track candidate from the calo PID of its tracks.
 
     pid_code:   0     = hadronic,
                 1     = dileptonic (any leptons),
@@ -680,41 +678,21 @@ def pid_decision(event,candidate):
                 2     = semileptonic(any lepton),
                 2.1   = semileptonic containing an e,
                 2.2   = semileptonic containing a μ,
-                3     = at least one track has unknown PID, #never used since truth but added for historical reasons
-                4     = fewer than two PID tracks available #two track candidates
+                3     = at least one track has unknown PID (no calo hit)
 
     """
 
-    if(len(event.Pid)<2):
-        print("Pid is less than 2 particles!") #sanity check
-        return 4
-
-    d1_mc=event.MCTrack[event.fitTrack2MC[candidate.GetDaughter(0)]]
-    d1_pdg=d1_mc.GetPdgCode()
-    d2_mc=event.MCTrack[event.fitTrack2MC[candidate.GetDaughter(1)]]
-    d2_pdg=d2_mc.GetPdgCode()
-
-    LEPTON_PDGS = {11, 13}      # 11 = electron, 13 = muon
-
-    d1_is_lepton = abs(d1_pdg) in LEPTON_PDGS
-    d2_is_lepton = abs(d2_pdg) in LEPTON_PDGS
-
-    d1_is_mu= (abs(d1_pdg)==13)
-    d2_is_mu= (abs(d2_pdg)==13)
-
-    d1_is_e= (abs(d1_pdg)==11)
-    d2_is_e= (abs(d2_pdg)==11)    
+    d1_reco = calo_pid_type(event, candidate.GetDaughter(0))
+    d2_reco = calo_pid_type(event, candidate.GetDaughter(1))
+    if d1_reco is None or d2_reco is None:
+        return 3
 
     # Track 1
-    d1_reco      = pid_apply_confusion(event, candidate.GetDaughter(0), true_type(d1_pdg))
-    #d1_reco = true_type(d1_pdg) #for now, no confusion matrix applied since we want to see the effect of the PID efficiency alone. Will be added in the future
     d1_is_lepton = d1_reco in ('e', 'mu')
     d1_is_mu     = (d1_reco == 'mu')
     d1_is_e      = (d1_reco == 'e')
 
     # Track 2
-    d2_reco      = pid_apply_confusion(event, candidate.GetDaughter(1), true_type(d2_pdg))
-    #d2_reco = true_type(d2_pdg) #for now, no confusion matrix applied since we want to see the effect of the PID efficiency alone. Will be added in the future
     d2_is_lepton = d2_reco in ('e', 'mu')
     d2_is_mu     = (d2_reco == 'mu')
     d2_is_e      = (d2_reco == 'e')
@@ -792,6 +770,8 @@ def initial_AnalysisContext(ShipGeo):
 
     geoMat = ROOT.genfit.TGeoMaterialInterface()
     ROOT.genfit.MaterialEffects.getInstance().init(geoMat)
+    ROOT.SetOwnership(geoMat, False)  # genfit::MaterialEffects singleton takes ownership (as in macro/ShipAna.py);
+                                      # otherwise Python deletes it on return -> segfault in MaterialEffects::stepper
     _genfit_bfield = ROOT.genfit.FairShipFields()
     _genfit_bfield.setField(_field_maker.getGlobalField())
     field_mgr = ROOT.genfit.FieldManager.getInstance()
@@ -799,10 +779,10 @@ def initial_AnalysisContext(ShipGeo):
 
     _genfit_field_ready = True
 
-def dileptonic_ip_tresh(part_vtx):
+def dileptonic_ip_tresh(part_vtx, ShipGeo):
     z = part_vtx.Z()
-    z_entrance = veto_geo.z0
-    z_exit = - z_entrance
+    z_entrance = ShipGeo.decayVolume.z0
+    z_exit = z_entrance + ShipGeo.decayVolume.length # He balloon ends at z0 + length (8327 cm)
     #dileptonic_ip_tresh(z) = m * z + b = -240 / (z_entrance - z_exit) * z + b = -240 / (z_entrance - z_exit) * z + 10 + 240 / (z_entrance - z_exit) * z_entrance
     #dileptonic_ip_tresh(z_entrance) = 10 = m * z_entrance + b
     #dileptonic_ip_tresh(z_exit) = 250 = m * z_exit + b
@@ -810,29 +790,24 @@ def dileptonic_ip_tresh(part_vtx):
     #dileptonic_ip_tresh(z_entrance) =  -240 / (z_entrance - z_exit) * z_entrance + b = 10 => 10 + 240 / (z_entrance - z_exit) * z_entrance = b
     return -240 / (z_entrance - z_exit) * z + 10 + 240 / (z_entrance - z_exit) * z_entrance
 
-def slice_function(z):
+def slice_function(z, ShipGeo):
     '''Returns the y border of the slice at a given z. The slice is defined as |y|<(z-z_{entrance})•25 cm/(z_{exit}-z_{entrance})+15 cm.'''
-    z_entrance =  veto_geo.z0
-    z_exit = - z_entrance
+    z_entrance = ShipGeo.decayVolume.z0
+    z_exit = z_entrance + ShipGeo.decayVolume.length
     y_border =(z-z_entrance)*25/(z_exit-z_entrance)+15
     return y_border
 
-def slice_sides_SBT(event):
+def slice_sides_SBT(event, ShipGeo):
     '''Returns true, if the truth IS vertex is in the slice |y|<(z-z_{entrance})•25 cm/(z_{exit}-z_{entrance})+15 cm. Than it is not included.'''
     z = event.MCTrack[0].GetStartZ()
-    y = event.MCTrack[0].GetStartY() 
-    y_border = slice_function(z)
+    y = event.MCTrack[0].GetStartY()
+    y_border = slice_function(z, ShipGeo)
     if abs(y) <= y_border:
         return True
     else:
         return False 
 
-def true_type(pdg):
-    if abs(pdg) == 11: return 'e'
-    if abs(pdg) == 13: return 'mu'
-    return 'hadron'
-
-### veto functions 
+### veto functions
 SBT_EFFICIENCY = 0.99 
 #UBTefficiency = 0.9   # Upstream background tagger
 random = ROOT.TRandom(13)
@@ -902,7 +877,7 @@ def extrapolateTrackToSBT(event, fitIndex, tol_cm=320.0, back_dist_m=60, n_steps
             node = nav.FindNode(p.X(), p.Y(), p.Z())
             if node and node.GetName().startswith(("LiSc", "VetoInnerWall", "VetoOuterWall","VetoVerticalRib","VetoLongitRib")):
                 predPos = p
-                predMom = state.getMom()
+                #predMom = state.getMom()
                 break
 
             target = p + state.getMom().Unit()*ds
@@ -923,7 +898,7 @@ def extrapolateTrackToSBT(event, fitIndex, tol_cm=320.0, back_dist_m=60, n_steps
             #rep.extrapolateToPoint(state, full_target, 1)
             rep.extrapolateToPoint(state, full_target, True)  
             predPos = state.getPos()
-            predMom = state.getMom()
+            #predMom = state.getMom()
             return [], xs, ys, zs
 
         # match the nearest SBT hits
@@ -946,7 +921,7 @@ def extrapolateTrackToSBT(event, fitIndex, tol_cm=320.0, back_dist_m=60, n_steps
 
         return hits_in_tol, xs, ys, zs
 
-def Digi_Hit_beforeCutSBT(hit, cutSBTDIS): #maybe this could be changed by using hit.GetXYZ()
+def Digi_Hit_beforeCutSBT(hit, cutSBTDIS, ShipGeo): #maybe this could be changed by using hit.GetXYZ()
     '''Returns True if there is any SBT hit before cutSBTDIS cm from vessel entrance. Then the event cannot be vetoed.'''
     #detectorID = hit.GetDetectorID()
     #detIDstr = str(detectorID)
@@ -954,7 +929,7 @@ def Digi_Hit_beforeCutSBT(hit, cutSBTDIS): #maybe this could be changed by using
     #if z_SBTcell(Zlayer) <= cutSBTDIS:
      #   print("z position of SBT cell:",z_SBTcell(Zlayer))
       #  return True 
-    if (hit.GetXYZ().Z() - veto_geo.z0) <= cutSBTDIS:
+    if (hit.GetXYZ().Z() - ShipGeo.decayVolume.z0) <= cutSBTDIS:
         return True # cannot be vetoed if there is no SBT between [0,cutSBTDIS] cm
     else:
         return False
@@ -980,18 +955,20 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
     if baseName == 'VetoVerticalRib': baseName = 'VetoLongitRib'
 
     region_label = region_label_from_basename(baseName)
+    if not region_label:
+        unclassified_DIS[baseName] += 1
 
     # ---------- check vertex efficiency ----------#
-    compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, veto_geo)
+    compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, ShipGeo.decayVolume.z0)
 
     # ---------- reject non-SBT IS early  ----------# 
     if onlySBTDIS and baseName not in sbt_region_names:
         # skip event entirely if IS did not occur in SBT
         return
-    if cutSBTDIS and baseName in sbt_region_names and (event.MCTrack[0].GetStartZ()-veto_geo.z0) < cutSBTDIS:
+    if cutSBTDIS and baseName in sbt_region_names and (event.MCTrack[0].GetStartZ()-ShipGeo.decayVolume.z0) < cutSBTDIS:
         # skip event entirely if IS occurred in the SBT but before cutSBTDIS cm from vessel entrance
         return
-    if cutSBTDISiny and baseName in sbt_region_names and slice_sides_SBT(event):
+    if cutSBTDISiny and baseName in sbt_region_names and slice_sides_SBT(event, ShipGeo):
         # skip event entirely if IS occurred in the "slice" of the SBT
         return
 
@@ -1026,7 +1003,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                     part.Momentum(selected_mom)
                     Energy = abs(selected_mom.E())
                     h[f'Energy_distribution'].Fill(Energy, weight)
-                    pid_code = pid_decision(event, candidate=part) # calculate the PID code based on truth info
+                    pid_code = pid_decision(event, candidate=part) # calculate the PID code from the calo PID
 
                     if pid_code == 1.1 or int(pid_code) == 3:
                         ee_any = True
@@ -1073,7 +1050,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                                         sbt_veto_any_per_thr[thr] = True
                     if (len(event.Particles) == 1):
                         reco_cand_any = True
-                    if (dist2InnerWall(selected_vtx,sgeo) > dist2iWall and dist2Entrance(selected_vtx) > 20 and is_in_fiducial(part, event, sgeo, ShipGeo)):
+                    if (dist2InnerWall(selected_vtx,sgeo) > dist2iWall and dist2Entrance(selected_vtx, ShipGeo) > 20 and is_in_fiducial(part, event, sgeo, ShipGeo)):
                         fiducial_any = True
                     if (part.GetDoca() < 1):
                         doca_any = True
@@ -1081,7 +1058,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                         ip10_any = True
                     if (impact_parameter(selected_vtx, selected_mom, ShipGeo) < 250):
                         ip250_any = True
-                    if (impact_parameter(selected_vtx, selected_mom, ShipGeo) < dileptonic_ip_tresh(selected_vtx)):
+                    if (impact_parameter(selected_vtx, selected_mom, ShipGeo) < dileptonic_ip_tresh(selected_vtx, ShipGeo)):
                         ipz_any = True
                     if partial_IP_cut and (impact_parameter(selected_vtx, selected_mom, ShipGeo) < partial_IP_cut):
                         ip_partial_any = True
@@ -1233,7 +1210,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 z_vtx=event.MCTrack[0].GetStartZ()
                 d2wall = dist2InnerWall(selected_vtx, sgeo)
                 h['Dist2WallvsVtx_z'].Fill(z_vtx, d2wall)
-                if dist2InnerWall(selected_vtx,sgeo) > dist2iWall and dist2Entrance(selected_vtx) > 20 and is_in_fiducial(selected_candidate, event, sgeo, ShipGeo):
+                if dist2InnerWall(selected_vtx,sgeo) > dist2iWall and dist2Entrance(selected_vtx, ShipGeo) > 20 and is_in_fiducial(selected_candidate, event, sgeo, ShipGeo):
                     update_selection_counts(region_label, 4, weight)  # fiducial
                     update_selection_rawcounts(region_label,4)
                     if selected_candidate.GetDoca() < 1:
@@ -1249,11 +1226,12 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                                     update_selection_rawcounts(region_label,6)
                                     ip_satisfied = True
                             elif channel == 'partialreco':
-                                if partial_IP_cut and impact_parameter(selected_vtx, selected_mom, ShipGeo) < partial_IP_cut:
-                                    update_selection_counts(region_label, 6, weight)  # IP
-                                    update_selection_rawcounts(region_label,6)
-                                    ip_satisfied = True
-                                elif impact_parameter(selected_vtx, selected_mom, ShipGeo) < dileptonic_ip_tresh(selected_vtx):
+                                if partial_IP_cut: # fixed IP cut replaces IP(z), no fallback to IP(z)
+                                    if impact_parameter(selected_vtx, selected_mom, ShipGeo) < partial_IP_cut:
+                                        update_selection_counts(region_label, 6, weight)  # IP
+                                        update_selection_rawcounts(region_label,6)
+                                        ip_satisfied = True
+                                elif impact_parameter(selected_vtx, selected_mom, ShipGeo) < dileptonic_ip_tresh(selected_vtx, ShipGeo):
                                     ip_satisfied = True
                                     update_selection_counts(region_label, 6, weight)  # IP
                                     update_selection_rawcounts(region_label,6)
@@ -1261,7 +1239,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                             # PID cut, applied last (after IP) so the cutflow matches selection_steps order
                             pid_satisfied = False
                             if ip_satisfied:
-                                pid_code = pid_decision(event, candidate=selected_candidate) #makes a decision with certain efficiency and confusion matrix
+                                pid_code = pid_decision(event, candidate=selected_candidate) # decision from the calo PID
                                 pid_leptonic = (int(pid_code) == 1 or int(pid_code) == 3)
                                 pid_semileptonic = (int(pid_code) == 2 or int(pid_code) == 3)
                                 if PID:
@@ -1300,9 +1278,9 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                                 for hit in bestHits:
                                     #print ("Best SBT hit position:", hit.GetXYZ().X(), hit.GetXYZ().Y(), hit.GetXYZ().Z())
                                     #print("slice function return:", slice_function(hit.GetXYZ().Z()))
-                                    if cutSBTDIS and Digi_Hit_beforeCutSBT(hit, cutSBTDIS): # for every hit we check whether its a hit before cutSBTDIS m -if so, then no veto can be applied
+                                    if cutSBTDIS and Digi_Hit_beforeCutSBT(hit, cutSBTDIS, ShipGeo): # for every hit we check whether its a hit before cutSBTDIS m -if so, then no veto can be applied
                                         continue 
-                                    elif cutSBTDISiny and abs(hit.GetXYZ().Y()) <= slice_function(hit.GetXYZ().Z()): # the y of the digi hit is in the slice than veto cannot be applied 
+                                    elif cutSBTDISiny and abs(hit.GetXYZ().Y()) <= slice_function(hit.GetXYZ().Z(), ShipGeo): # the y of the digi hit is in the slice than veto cannot be applied 
                                         continue
                                     valid_hits.append(hit)
                                 #main veto decision
@@ -1453,6 +1431,10 @@ def Main_function():
     outdir = os.path.join(directory, tag + options_tag)
     os.makedirs(outdir, exist_ok=True)
     output_base = os.path.join(outdir, '')  # ergibt outdir + '/' als Präfix
+    # detector layout from the geometry: z start/end of every component as text, and for the xyz plots
+    layout = xyzplots.read_layout(sgeo) if sgeo else None
+    if layout:
+        xyzplots.write_layout_txt(layout, output_base + 'detector_layout.txt')
     persist_xy_weight_sums(output_base)
     persist_selection_table(output_base)
     persist_pid_efficiencies(output_base)
@@ -1467,11 +1449,12 @@ def Main_function():
     ut.writeHists(h, output_base + 'plots.root')
     print(f"Histograms saved to {output_base + 'plots.root'}")
     # Generate xyz scatter plots
-    if xyz_groups:
+    if xyz_groups and layout:
         print("Generating xyz position plots...")
         xyzplots.generate_plots_from_data(
         xyz_groups,
         outdir_name=f"plots_{options_tag}",
+        layout=layout,
         mass_cut=options.mass_cut,
         sbt_veto=SBTVeto,
         test=options.testing_code
@@ -1483,6 +1466,8 @@ def Main_function():
                 for step in range(8):
                     counts_per_veto[thr][reg][step] = counts[reg][step]
         make_TestVetos_plots(output_base)
+    if unclassified_DIS:
+        print("DIS events in no region (not in the cutflow):", unclassified_DIS.most_common())
     for key in keylist_hist:
         h[key].SetOption('HIST')
     for key in keylist_colz:

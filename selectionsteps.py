@@ -1,4 +1,6 @@
+from array import array
 from collections import defaultdict
+import ROOT
 from tabulate import tabulate
 # ---------- module-level config variables (set via init_config) ----------#
 channel = None
@@ -41,10 +43,35 @@ selection_steps = [
 
  # add combined cut as last step, with different name if not applying cuts
 sbt_region_names = {'LiSc','VetoInnerWall','VetoOuterWall','VetoLongitRib'}
+sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib'] # region labels summed up in the SBT(sum) row
+region_map = { # geometry volume base name -> region label
+    'DecayVacuum': 'helium',
+    'LiSc': 'LiSc',
+    'VetoInnerWall': 'inner_wall',
+    'VetoOuterWall': 'outer_wall',
+    'VetoLongitRib': 'rib',
+    'VetoVerticalRib': 'rib',
+    'glass': 'UBT'
+}
 
 # ---------- setting histograms and dictionaries ----------#
 counts = {reg: [0.0 for _ in selection_steps] for reg in region_labels} #counts[region][step_index] creates empty table
 counts_raw = {reg: [0 for _ in selection_steps] for reg in region_labels} #same but unweighted counts
+
+def set_regions(labels, sbt_labels, sbt_names, basename_map):
+    """Replace the LiSc region definitions, e.g. for the steel support geometry.
+    Changes everything in place, so names imported via 'from selectionsteps import ...' stay valid.
+    Call before anything is filled (and before the mass_cut padding of counts)."""
+    region_labels[:] = labels
+    sbt_regions[:] = sbt_labels
+    sbt_region_names.clear()
+    sbt_region_names.update(sbt_names)
+    region_map.clear()
+    region_map.update(basename_map)
+    counts.clear()
+    counts.update({reg: [0.0 for _ in selection_steps] for reg in region_labels})
+    counts_raw.clear()
+    counts_raw.update({reg: [0 for _ in selection_steps] for reg in region_labels})
 h = {} # will store the histogram objects
 xy_weight_sums = defaultdict(float)  # track total weights for xy_at_UBT histograms
 xy_weight_inside = defaultdict(float)  # track inside-UBT weight totals for xy_at_UBT histograms
@@ -58,6 +85,8 @@ pid_eff_counts = {row: {'He': 0.0, 'SBT': 0.0} for row in pid_eff_rows}
 pid_eff_event_counts = {'He': 0.0, 'SBT': 0.0}
 mumu_origin_counts = defaultdict(float) #Tracks the origin of mu mu events 
 mu_origin_counts = [] #Tracks the origin of remaining events after cuts and veto are applied
+PHOTON_EMIN = 0.01  # GeV, min. energy of a DIS photon to be counted
+photon_counts = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))  # [stage][region][quantity]
 vtx_eff_counts = {'reconstructible': 0, 'found': 0, 'charge_misid': 0} # global counters for overall efficiency number
 cut_eff_rows = ['has a reco candidate', 'good daughter', 'has reco cand + good daughters', '1reco cand', 'fiducial', 'DOCA', 'IP<10', 'IP<250', 'IP<IP(z)', 'SBT veto', 'UBT Veto', 'mass > 0.15 GeV', 'basic cuts + IP<10', 'basic cuts + IP<250', 'basic cuts + IP<IP(z)', 'basic cuts + mass > 0.15 GeV', 'basic cuts + IP<10 f', 'basic cuts + IP<250 f', 'basic cuts + IP<IP(z) f', 'basic cuts + mass > 0.15 GeV f', 'basic cuts + IP<10 + SBT veto', 'basic cuts + IP<250 + SBT veto', 'basic cuts + IP<IP(z) + SBT veto', 'basic cuts + mass > 0.15 GeV + SBT veto', 'basic cuts + IP<10 + SBT veto f', 'basic cuts + IP<250 + SBT veto f', 'basic cuts + IP<IP(z) + SBT veto f', 'basic cuts + mass > 0.15 GeV + SBT veto f']
 cand_type_labels = ["ee", "mumu", "emu", "ex", "mux", "ll", "lx", "all"]
@@ -136,7 +165,6 @@ def persist_selection_table(outfile_base):
         return
 
     # --- build aggregated SBT row ---
-    sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib']
     sbt_vals = [
         sum(counts.get(r, [0.0] * len(selection_steps))[i] for r in sbt_regions)
         for i in range(len(selection_steps))
@@ -306,7 +334,6 @@ def persist_selection_rawtable(outfile_base):
         return
 
     # --- build aggregated SBT row ---
-    sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib']
     sbt_vals = [
         sum(counts_raw.get(r, [0.0] * len(selection_steps))[i] for r in sbt_regions)
         for i in range(len(selection_steps))
@@ -536,6 +563,49 @@ def persist_mu_origin_counts(outfile_base):
     except Exception as e:
         print(f"Warning: could not save mu origin counts to {txt_path} ({e})")
 
+def update_photon_counts(event, stage, region_label, weight):
+    """Count photons produced at the DIS vertex (MCTrack motherId 0) and whether they enter the Ecal (EcalPoint trackID)."""
+    mu = event.MCTrack[0]
+    # motherId 0 also holds one upstream 'history' photon per event (~212 GeV, metres before the DIS) -> require start at DIS vertex
+    at_vtx = lambda tr: abs(tr.GetStartZ() - mu.GetStartZ()) < 0.1 and abs(tr.GetStartX() - mu.GetStartX()) < 0.1 and abs(tr.GetStartY() - mu.GetStartY()) < 0.1
+    gammas = [j for j, tr in enumerate(event.MCTrack)
+              if tr.GetPdgCode() == 22 and tr.GetMotherId() == 0 and tr.GetEnergy() > PHOTON_EMIN and at_vtx(tr)]
+    ecal_ids = {p.GetTrackID() for p in event.EcalPoint}
+    n_ecal = sum(j in ecal_ids for j in gammas)
+    c = photon_counts[stage][region_label]
+    c['events'] += weight;               c['events raw'] += 1
+    c['photons'] += weight * len(gammas); c['photons raw'] += len(gammas)
+    c['photons in Ecal'] += weight * n_ecal; c['photons in Ecal raw'] += n_ecal
+    if gammas:
+        c['events w/ photon'] += weight;  c['events w/ photon raw'] += 1
+    if n_ecal:
+        c['events w/ photon in Ecal'] += weight; c['events w/ photon in Ecal raw'] += 1
+
+def persist_photon_counts(outfile_base):
+    """Write DIS-photon table per stage and region (+ total row) to txt."""
+    if not photon_counts:
+        return
+    q = ['events', 'events w/ photon', 'events w/ photon in Ecal', 'photons', 'photons in Ecal']
+    headers = ['stage', 'region'] + [f'{x} (weighted / raw)' for x in q] + ['frac. events w/ photon', 'frac. of those w/ photon in Ecal']
+    rows = []
+    for stage, per_region in photon_counts.items():
+        total = defaultdict(float)
+        for c in per_region.values():
+            for k, v in c.items():
+                total[k] += v
+        for region, c in list(per_region.items()) + [('total', total)]:
+            frac_g = c['events w/ photon'] / c['events'] if c['events'] else 0.0
+            frac_e = c['events w/ photon in Ecal'] / c['events w/ photon'] if c['events w/ photon'] else 0.0
+            rows.append([stage, region] + [f"{c[x]:.4g} / {int(c[x + ' raw'])}" for x in q] + [f'{frac_g:.3f}', f'{frac_e:.3f}'])
+    txt_path = outfile_base + 'PhotonCounts.txt'
+    try:
+        with open(txt_path, 'w') as txt_out:
+            txt_out.write(f'DIS photons: pdg 22, MCTrack motherId 0, start at DIS vertex (<1 mm), E > {PHOTON_EMIN} GeV; "in Ecal" = trackID has an EcalPoint\n')
+            txt_out.write(tabulate(rows, headers=headers, tablefmt='grid') + '\n')
+        print(f"Photon counts table to {txt_path}")
+    except Exception as e:
+        print(f"Warning: could not save photon counts to {txt_path} ({e})")
+
 def persist_SBT_stats(outfile_base):
     """Write infos on remaimning events about SBT hits and vertex positions to a text file."""
     if not event_log_lines:
@@ -549,15 +619,6 @@ def persist_SBT_stats(outfile_base):
         print(f"Warning: could not save SBT stats to {txt_path} ({e})")
 
 def region_label_from_basename(base):
-    region_map = {
-        'DecayVacuum': 'helium',
-        'LiSc': 'LiSc',
-        'VetoInnerWall': 'inner_wall',
-        'VetoOuterWall': 'outer_wall',
-        'VetoLongitRib': 'rib',
-        'VetoVerticalRib': 'rib',
-        'glass': 'UBT'
-    }
     return region_map.get(base)
 
 def update_selection_counts(region_label, step_index,weight):
@@ -604,6 +665,22 @@ def _factorized_step_value(raw_vals, target_step, region_key):
         8: denom_sbt,      # SBT veto  <-- corrected
     }
 
+    # same step indices as in persist_selection_table (PID is step 7)
+    ip_effcuts_row = 'IP<10' if channel == 'fullreco' else 'IP<IP(z)'
+    if channel == 'partialreco' and partial_IP_cut is not None:
+        ip_effcuts_row = f'IP<{partial_IP_cut}'
+    step_to_effcuts = {2: 'good daughter', 3: '1reco cand', 4: 'fiducial', 5: 'DOCA', 6: ip_effcuts_row}
+    if SBTVeto is not None:
+        step_to_effcuts[8] = 'SBT veto'
+    pid_row = {'partialreco': 'll', 'fullreco': 'lx'}.get(channel)
+
+    def step_efficiency(i, denom):
+        if i == 7:
+            pid_denom = pid_eff_event_counts[region_key]
+            return pid_eff_counts[pid_row][region_key] / pid_denom if pid_row and pid_denom else None
+        row = step_to_effcuts.get(i)
+        return cut_eff_counts[row][region_key]['all'] / denom if row and denom else None
+
     last_nonzero = None
     backfilling  = False
     result       = 0.0
@@ -617,9 +694,8 @@ def _factorized_step_value(raw_vals, target_step, region_key):
                 last_nonzero = v
                 result = v
             else:
-                effcuts_row = step_to_effcuts.get(i)
-                if effcuts_row and denom and last_nonzero is not None:
-                    eff    = cut_eff_counts[effcuts_row][region_key]['all'] / denom
+                eff = step_efficiency(i, denom)
+                if eff is not None and last_nonzero is not None:
                     filled = last_nonzero * eff
                     last_nonzero = filled
                     result = filled
@@ -627,9 +703,8 @@ def _factorized_step_value(raw_vals, target_step, region_key):
                     result = 0.0
                 backfilling = True
         else:
-            effcuts_row = step_to_effcuts.get(i)
-            if effcuts_row and denom and last_nonzero is not None and last_nonzero != 0.0:
-                eff    = cut_eff_counts[effcuts_row][region_key]['all'] / denom
+            eff = step_efficiency(i, denom)
+            if eff is not None and last_nonzero is not None and last_nonzero != 0.0:
                 filled = last_nonzero * eff
                 last_nonzero = filled
                 result = filled
@@ -640,7 +715,6 @@ def _factorized_step_value(raw_vals, target_step, region_key):
 
 def make_TestVetos_plots(outfile_base):
     cand_label = "all"
-    sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib']
     n = len(veto_thresholds)
 
     x       = array('d', [float(t) for t in veto_thresholds])
@@ -661,8 +735,8 @@ def make_TestVetos_plots(outfile_base):
     ]
 
     for i, thr in enumerate(veto_thresholds):
-        he_total_events  = cut_eff_counts['has reco candidate + good daughters']['He'][cand_label]
-        sbt_total_events = cut_eff_counts['has reco candidate + good daughters']['SBT'][cand_label]
+        he_total_events  = cut_eff_counts['has reco cand + good daughters']['He'][cand_label]
+        sbt_total_events = cut_eff_counts['has reco cand + good daughters']['SBT'][cand_label]
 
         # ---- Helium --------------------------------------------------------
         he_raw       = counts.get('helium', [0.0] * len(selection_steps))
@@ -672,7 +746,8 @@ def make_TestVetos_plots(outfile_base):
 
         he_veto_eff  = (cut_eff_counts_per_veto[thr]['SBT veto']['He'][cand_label] / he_total_events) if he_total_events else 0.0
 
-        real_he_after = counts.get('helium', [0.0] * len(selection_steps))[8]
+        thr_counts    = counts_per_veto.get(thr, counts)
+        real_he_after = thr_counts.get('helium', [0.0] * len(selection_steps))[8]
         he_after      = real_he_after if real_he_after != 0.0 else he_pre_veto * he_veto_eff
         factorized_he = (real_he_after == 0.0)
 
@@ -691,7 +766,7 @@ def make_TestVetos_plots(outfile_base):
 
         sbt_veto_eff  = (cut_eff_counts_per_veto[thr]['SBT veto']['SBT'][cand_label] / sbt_total_events) if sbt_total_events else 0.0
 
-        real_sbt_after = sum(counts.get(r, [0.0] * len(selection_steps))[8] for r in sbt_regions)
+        real_sbt_after = sum(thr_counts.get(r, [0.0] * len(selection_steps))[8] for r in sbt_regions)
         sbt_after      = real_sbt_after if real_sbt_after != 0.0 else sbt_pre_veto * sbt_veto_eff
         factorized_sbt = (real_sbt_after == 0.0)
 

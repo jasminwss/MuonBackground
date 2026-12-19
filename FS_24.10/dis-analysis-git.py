@@ -24,6 +24,7 @@ from selectionsteps import (region_labels, selection_steps, sbt_region_names, h,
     record_xy_weight, persist_xy_weight_sums, persist_selection_table,
     persist_selection_rawtable, persist_pid_efficiencies, persist_cut_efficiencies,
     persist_mumu_origin_counts, persist_mu_origin_counts, persist_SBT_stats,
+    update_photon_counts, persist_photon_counts,
     region_label_from_basename, update_selection_counts, update_selection_rawcounts,
     _xyz_ensure, _factorized_step_value, make_TestVetos_plots
 )
@@ -154,6 +155,8 @@ if options.TestVetos:
     counts_per_veto = {thr: {reg: [0.0 for _ in selection_steps] for reg in region_labels} for thr in veto_thresholds}
 else:
     veto_thresholds = []
+    cut_eff_counts_per_veto = {}
+    counts_per_veto = {}
 
 options_tag = ''
 options_tag += 'cut_'
@@ -259,6 +262,8 @@ selectionsteps.init_config({
     'x0': x0, 'x1': x1, 'y0': y0, 'y1': y1,
     'options_tag': options_tag,
     'veto_thresholds': veto_thresholds,
+    'cut_eff_counts_per_veto': cut_eff_counts_per_veto,
+    'counts_per_veto': counts_per_veto,
     'event_log_lines': event_log_lines,
     'xyz_groups': xyz_groups,
     'pdg_name_map': pdg_name_map,
@@ -457,6 +462,15 @@ def dist2InnerWall(part_vtx,sgeo):
 
 def dist2Entrance(part_vtx):
     return part_vtx.Z() - veto_geo.z0
+
+z_exit_lid = None # z (cm) of the inner surface of the decay vessel exit lid, set from the geometry by init_z_exit_lid
+def init_z_exit_lid(sgeo):
+    """Set z_exit_lid (end of DecayVacuum along z) from the geometry."""
+    global z_exit_lid
+    sgeo.InitTrack(0, 0, 0, 0, 0, 1)
+    sgeo.FindNextBoundary()
+    z_exit_lid = sgeo.GetStep()
+    print("z of decay vessel exit lid (cm):", z_exit_lid)
 
 def impact_parameter(part_vtx,part_mom,ShipGeo):
   P = ROOT.TVector3(part_mom.X(),part_mom.Y(),part_mom.Z())
@@ -788,7 +802,7 @@ def initial_AnalysisContext(ShipGeo):
 def dileptonic_ip_tresh(part_vtx):
     z = part_vtx.Z()
     z_entrance = veto_geo.z0
-    z_exit = - z_entrance
+    z_exit = z_exit_lid
     #dileptonic_ip_tresh(z) = m * z + b = -240 / (z_entrance - z_exit) * z + b = -240 / (z_entrance - z_exit) * z + 10 + 240 / (z_entrance - z_exit) * z_entrance
     #dileptonic_ip_tresh(z_entrance) = 10 = m * z_entrance + b
     #dileptonic_ip_tresh(z_exit) = 250 = m * z_exit + b
@@ -799,7 +813,7 @@ def dileptonic_ip_tresh(part_vtx):
 def slice_function(z):
     '''Returns the y border of the slice at a given z. The slice is defined as |y|<(z-z_{entrance})•25 cm/(z_{exit}-z_{entrance})+15 cm.'''
     z_entrance =  veto_geo.z0
-    z_exit = - z_entrance
+    z_exit = z_exit_lid
     y_border =(z-z_entrance)*25/(z_exit-z_entrance)+15
     return y_border
 
@@ -967,7 +981,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
     region_label = region_label_from_basename(baseName)
 
     # ---------- check vertex efficiency ----------#
-    compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, veto_geo)
+    compute_vertexing_efficiency(event, sgeo, h, vtx_eff_counts, ShipGeo, veto_geo.z0)
 
     # ---------- reject non-SBT IS early  ----------# 
     if onlySBTDIS and baseName not in sbt_region_names:
@@ -1143,7 +1157,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 for thr in veto_thresholds:
                     if not sbt_veto_any_per_thr[thr]:
                         cut_eff_counts_per_veto[thr]['SBT veto'][region_key][cand_label] += weight
-                if not ubt_veto:
+                if not ubt_veto and any_recocand and gd_any: # ubt_veto is only set for good-daughter candidates, so count only those (same denominator as the other rows)
                     cut_eff_counts['UBT Veto'][region_key][cand_label] += weight
                 if mass_any: 
                     cut_eff_counts['mass > 0.15 GeV'][region_key][cand_label] += weight
@@ -1263,6 +1277,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
 
                             #extrapolation veto
                             if pid_satisfied:
+                                update_photon_counts(event, 'after PID (before SBT veto)', region_label, weight)
                                 Energy = abs(selected_mom.E())
                                 h[f'Energy_distribution2'].Fill(Energy, weight)
                                 #SBT Extrapolation veto
@@ -1309,6 +1324,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                                 else:
                                     update_selection_counts(region_label, 8, weight)  # SBT Veto passed
                                     update_selection_rawcounts(region_label,8)
+                                    update_photon_counts(event, 'after SBT veto (all cuts)', region_label, weight)
                                     if options.mass_cut and selected_mom.M()<= 0.15:
                                         pass  # veto triggered, do not count
                                     else:
@@ -1398,7 +1414,9 @@ def Main_function():
                     sgeo = fgeo.FAIRGeom
                     if not _genfit_field_ready:
                         initial_AnalysisContext(ShipGeo)
-                
+                    if z_exit_lid is None:
+                        init_z_exit_lid(sgeo)
+
                 if options.testing_code and files > 1:
                     break
                 
@@ -1436,6 +1454,7 @@ def Main_function():
     persist_cut_efficiencies(output_base)
     persist_mumu_origin_counts(output_base)
     persist_mu_origin_counts(output_base)
+    persist_photon_counts(output_base)
     persist_SBT_stats(output_base)
     persist_selection_rawtable(output_base)
     persist_vertexing_efficiency(output_base, h, vtx_eff_counts)
